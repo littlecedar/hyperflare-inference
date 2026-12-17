@@ -235,6 +235,48 @@ def test_root_source_reads_unaligned_ranges_through_direct_descriptors(tmp_path)
             assert client.read("weights.safetensors", offset, width, rows, stride) == expected
 
 
+def test_root_source_opens_only_safetensors_directly(tmp_path):
+    direct = getattr(os, "O_DIRECT", 0)
+    if not direct:
+        pytest.skip("platform has no O_DIRECT")
+    with connected(tmp_path) as (client, server, _):
+        shard = server.source.files["weights.safetensors"]
+        if not shard.direct:
+            pytest.skip("filesystem rejects O_DIRECT reads")
+        assert fcntl.fcntl(shard.descriptor, fcntl.F_GETFL) & direct
+        for name in ("config.json", "model.safetensors.index.json"):
+            held = server.source.files[name]
+            assert not held.direct
+            assert not fcntl.fcntl(held.descriptor, fcntl.F_GETFL) & direct
+        assert client.read("config.json", 0, 2) == b"{}"
+
+
+def test_checkpoint_inspection_reads_headers_in_direct_mode(tmp_path, monkeypatch):
+    direct = getattr(os, "O_DIRECT", 0)
+    if not direct:
+        pytest.skip("platform has no O_DIRECT")
+    original = tmp_path / "original"
+    checkpoint(original)
+    description = SimpleNamespace(repository=str(original), revision="immutable")
+    root = transport.RootSource(original, description)
+    try:
+        if not root.files["weights.safetensors"].direct:
+            pytest.skip("filesystem rejects O_DIRECT reads")
+        reads = []
+        preadv = os.preadv
+
+        def record(descriptor, buffers, offset, flags=0):
+            reads.append(bool(fcntl.fcntl(descriptor, fcntl.F_GETFL) & direct))
+            return preadv(descriptor, buffers, offset, flags)
+
+        monkeypatch.setattr(os, "preadv", record)
+        manifest = inspect_indexed_checkpoint(original)
+        assert manifest.tensors["selected"].shard == "weights.safetensors"
+        assert reads and all(reads)
+    finally:
+        root.close()
+
+
 def test_root_source_falls_back_when_direct_reads_are_unsupported(tmp_path, monkeypatch):
     direct = getattr(os, "O_DIRECT", 0)
     if not direct:
@@ -252,6 +294,7 @@ def test_root_source_falls_back_when_direct_reads_are_unsupported(tmp_path, monk
         assert not held.direct
         assert not fcntl.fcntl(held.descriptor, fcntl.F_GETFL) & direct
         assert client.read("weights.safetensors", start + 1, 2, 4, 8) == bytes((1, 2, 9, 10, 17, 18, 25, 26))
+        assert inspect_indexed_checkpoint(tmp_path / "original").tensors["selected"].shard == "weights.safetensors"
 
 
 def test_cached_snapshot_link_validation_detects_link_and_target_changes(tmp_path):

@@ -209,10 +209,13 @@ def _direct_read(descriptor, scratch, offset, length):
             delta = offset - aligned
             payload = min(length, DIRECT_CHUNK - delta)
             window = (delta + payload + DIRECT_ALIGNMENT - 1) // DIRECT_ALIGNMENT * DIRECT_ALIGNMENT
+            part = view[:window]
             try:
-                count = os.preadv(descriptor, [view[:window]], aligned)
+                count = os.preadv(descriptor, [part], aligned)
             except InterruptedError:
                 continue
+            finally:
+                part.release()
             if count <= delta:
                 break
             take = min(payload, count - delta)
@@ -222,6 +225,48 @@ def _direct_read(descriptor, scratch, offset, length):
     finally:
         view.release()
     return bytes(data)
+
+
+@contextmanager
+def header_reader(path):
+    """Read a safetensors header in the same access mode as DirectWeightSession.
+
+    b12x opens safetensors shards O_DIRECT. BeeGFS returns EIO when a buffered
+    read of a file overlaps an active O_DIRECT read of the same file, so header
+    inspection uses O_DIRECT when the filesystem accepts aligned reads and falls
+    back to buffered I/O only when it rejects them.
+    """
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    direct_flag = getattr(os, "O_DIRECT", 0)
+    descriptor = scratch = None
+    if direct_flag:
+        try:
+            descriptor = os.open(path, flags | direct_flag)
+            scratch = mmap.mmap(-1, DIRECT_CHUNK)
+            _direct_read(descriptor, scratch, 0, DIRECT_ALIGNMENT)
+        except OSError as error:
+            if descriptor is not None:
+                os.close(descriptor)
+            if scratch is not None:
+                scratch.close()
+            if error.errno not in _DIRECT_UNSUPPORTED:
+                raise
+            descriptor = scratch = None
+    try:
+        if descriptor is None:
+            descriptor = os.open(path, flags)
+        if scratch is None:
+            def read(offset, length):
+                return os.pread(descriptor, length, offset)
+        else:
+            def read(offset, length):
+                return _direct_read(descriptor, scratch, offset, length)
+        yield os.fstat(descriptor).st_size, read
+    finally:
+        if scratch is not None:
+            scratch.close()
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def file_identity_path(path, *, follow_symlinks=True):
@@ -286,7 +331,10 @@ class RootSource:
 
     def _open(self, path, name):
         flags = os.O_RDONLY | os.O_CLOEXEC
-        direct_flag = getattr(os, "O_DIRECT", 0)
+        # DirectWeightSession opens only safetensors shards O_DIRECT. Metadata files
+        # stay buffered because rank zero and remote peers read them buffered, and
+        # mixing modes on one file returns EIO on BeeGFS.
+        direct_flag = getattr(os, "O_DIRECT", 0) if name.endswith(".safetensors") else 0
         direct = False
         descriptor = None
         if direct_flag:
