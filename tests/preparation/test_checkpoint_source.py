@@ -235,6 +235,81 @@ def test_root_source_reads_unaligned_ranges_through_direct_descriptors(tmp_path)
             assert client.read("weights.safetensors", offset, width, rows, stride) == expected
 
 
+def test_root_source_reads_a_bounded_range_in_one_direct_window(tmp_path, monkeypatch):
+    direct = getattr(os, "O_DIRECT", 0)
+    if not direct:
+        pytest.skip("platform has no O_DIRECT")
+    original = tmp_path / "original"
+    original.mkdir()
+    data = bytes(range(256)) * (transport.BLOCK_BYTES // 256) + b"\x00" * 8192
+    header = json.dumps({"tensor": {"dtype": "U8", "shape": [len(data)],
+                                    "data_offsets": [0, len(data)]}}).encode()
+    start = 8 + len(header)
+    (original / "weights.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + data)
+    description = SimpleNamespace(repository=str(original), revision="immutable")
+    root = transport.RootSource(original, description)
+    try:
+        held = root.files["weights.safetensors"]
+        if not held.direct:
+            pytest.skip("filesystem rejects O_DIRECT reads")
+        calls = []
+        preadv = os.preadv
+
+        def record(descriptor, buffers, offset, flags=0):
+            calls.append((descriptor, sum(len(buffer) for buffer in buffers), offset))
+            return preadv(descriptor, buffers, offset, flags)
+
+        monkeypatch.setattr(os, "preadv", record)
+        offset = start + 123
+        assert root.read("weights.safetensors", offset, transport.BLOCK_BYTES) == data[123:123 + transport.BLOCK_BYTES]
+        aligned = offset - offset % transport.DIRECT_ALIGNMENT
+        window = (offset - aligned + transport.BLOCK_BYTES + transport.DIRECT_ALIGNMENT - 1) // transport.DIRECT_ALIGNMENT * transport.DIRECT_ALIGNMENT
+        assert calls == [(held.descriptor, window, aligned)]
+    finally:
+        root.close()
+
+
+def test_root_source_concurrent_direct_reads_overlap(tmp_path, monkeypatch):
+    direct = getattr(os, "O_DIRECT", 0)
+    if not direct:
+        pytest.skip("platform has no O_DIRECT")
+    original = tmp_path / "original"
+    start = checkpoint(original)
+    description = SimpleNamespace(repository=str(original), revision="immutable")
+    root = transport.RootSource(original, description)
+    try:
+        held = root.files["weights.safetensors"]
+        if not held.direct:
+            pytest.skip("filesystem rejects O_DIRECT reads")
+        barrier = threading.Barrier(2, timeout=5)
+        preadv = os.preadv
+        results, errors = [], []
+
+        def overlap(descriptor, buffers, offset, flags=0):
+            if descriptor == held.descriptor:
+                barrier.wait()
+            return preadv(descriptor, buffers, offset, flags)
+
+        monkeypatch.setattr(os, "preadv", overlap)
+
+        def worker():
+            try:
+                results.append(root.read("weights.safetensors", start + 1, 2, 4, 8))
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert not errors
+        assert not any(thread.is_alive() for thread in threads)
+        assert sorted(results) == [bytes((1, 2, 9, 10, 17, 18, 25, 26))] * 2
+    finally:
+        root.close()
+
+
 def test_root_source_opens_only_safetensors_directly(tmp_path):
     direct = getattr(os, "O_DIRECT", 0)
     if not direct:

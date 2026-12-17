@@ -27,7 +27,8 @@ import time
 BLOCK_BYTES = 4 << 20
 METADATA_BYTES = 256 << 20
 DIRECT_ALIGNMENT = 4096
-DIRECT_CHUNK = 64 << 10
+# One aligned window holds any bounded checkpoint request at any alignment.
+DIRECT_CHUNK = BLOCK_BYTES + DIRECT_ALIGNMENT
 MARKER = ".flare-remote-source.json"
 _OWNER = ContextVar("flare_checkpoint_source", default=None)
 _DIRECT_UNSUPPORTED = (errno.EINVAL, errno.EOPNOTSUPP)
@@ -189,18 +190,13 @@ class HeldFile:
             cause = error
         self._changed(cause)
 
-    def validate_descriptor(self):
-        try:
-            if file_identity(self.descriptor) == self.identity:
-                return
-            cause = None
-        except OSError as error:
-            cause = error
-        self._changed(cause)
-
 
 def _direct_read(descriptor, scratch, offset, length):
-    """Read an arbitrary range from an O_DIRECT descriptor through an aligned buffer."""
+    """Read an arbitrary range from an O_DIRECT descriptor through aligned windows.
+
+    Scratching at least DIRECT_CHUNK bytes lets any bounded checkpoint request fit
+    one preadv window; longer reads continue in aligned DIRECT_CHUNK windows.
+    """
     data = bytearray()
     view = memoryview(scratch)
     try:
@@ -290,8 +286,9 @@ class RootSource:
         if (self.snapshot / MARKER).exists():
             raise ValueError("a metadata-only remote source cannot publish a checkpoint")
         self.files = {}
-        self._scratch = None
-        self._read_lock = threading.Lock()
+        self._scratch_local = threading.local()
+        self._scratch_buffers = []
+        self._scratch_lock = threading.Lock()
         entries, metadata_bytes = [], 0
         try:
             for path in sorted(self.snapshot.rglob("*")):
@@ -372,24 +369,26 @@ class RootSource:
             raise
 
     def _scratch_buffer(self):
-        if self._scratch is None and getattr(os, "O_DIRECT", 0):
-            self._scratch = mmap.mmap(-1, DIRECT_CHUNK)
-        return self._scratch
+        scratch = getattr(self._scratch_local, "buffer", None)
+        if scratch is None:
+            scratch = mmap.mmap(-1, DIRECT_CHUNK)
+            self._scratch_local.buffer = scratch
+            with self._scratch_lock:
+                self._scratch_buffers.append(scratch)
+        return scratch
 
     def _read(self, held, offset, length):
         if held.direct:
-            with self._read_lock:
-                return _direct_read(held.descriptor, self._scratch_buffer(), offset, length)
+            return _direct_read(held.descriptor, self._scratch_buffer(), offset, length)
         return os.pread(held.descriptor, length, offset)
 
     def read(self, name, offset, width, rows=1, stride=0):
         held = self.files[relative_name(name)]
         extent = row_extent(held.identity[2], offset, width, rows, stride)
-        held.validate()
         raw = self._read(held, offset, extent)
+        held.validate()
         if len(raw) != extent:
             raise ConnectionError("checkpoint source read was truncated")
-        held.validate_descriptor()
         result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
         release_read_pages(held.descriptor, offset, extent)
         return result
@@ -399,9 +398,11 @@ class RootSource:
             release_read_pages(held.descriptor)
             os.close(held.descriptor)
         self.files.clear()
-        if self._scratch is not None:
-            self._scratch.close()
-            self._scratch = None
+        with self._scratch_lock:
+            buffers, self._scratch_buffers = self._scratch_buffers, []
+        for scratch in buffers:
+            scratch.close()
+        self._scratch_local.buffer = None
 
 
 class SourceServer:
