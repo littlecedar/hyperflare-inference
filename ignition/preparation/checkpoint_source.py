@@ -7,9 +7,11 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import errno
 import hashlib
 import hmac
 import json
+import mmap
 import os
 from pathlib import Path
 import queue
@@ -24,8 +26,11 @@ import time
 
 BLOCK_BYTES = 4 << 20
 METADATA_BYTES = 256 << 20
+DIRECT_ALIGNMENT = 4096
+DIRECT_CHUNK = 64 << 10
 MARKER = ".flare-remote-source.json"
 _OWNER = ContextVar("flare_checkpoint_source", default=None)
+_DIRECT_UNSUPPORTED = (errno.EINVAL, errno.EOPNOTSUPP)
 
 
 def _json(value):
@@ -165,20 +170,62 @@ class HeldFile:
     descriptor: int
     identity: tuple
     name: str
+    resolved: Path
+    path_identity: tuple
+    direct: bool
+
+    def _changed(self, cause=None):
+        raise RuntimeError(f"checkpoint source changed after admission: {self.name}") from cause
 
     def validate(self):
         try:
-            if file_identity(self.descriptor) == self.identity and file_identity_path(self.path) == self.identity:
+            if (file_identity(self.descriptor) == self.identity
+                    and file_identity_path(self.path, follow_symlinks=False) == self.path_identity
+                    and (self.resolved == self.path or file_identity_path(self.resolved) == self.identity)):
                 return
             cause = None
         except OSError as error:
             # The error text carries the absolute path and is sent to the peer.
             cause = error
-        raise RuntimeError(f"checkpoint source changed after admission: {self.name}") from cause
+        self._changed(cause)
+
+    def validate_descriptor(self):
+        try:
+            if file_identity(self.descriptor) == self.identity:
+                return
+            cause = None
+        except OSError as error:
+            cause = error
+        self._changed(cause)
 
 
-def file_identity_path(path):
-    value = path.stat()
+def _direct_read(descriptor, scratch, offset, length):
+    """Read an arbitrary range from an O_DIRECT descriptor through an aligned buffer."""
+    data = bytearray()
+    view = memoryview(scratch)
+    try:
+        while length:
+            aligned = offset - offset % DIRECT_ALIGNMENT
+            delta = offset - aligned
+            payload = min(length, DIRECT_CHUNK - delta)
+            window = (delta + payload + DIRECT_ALIGNMENT - 1) // DIRECT_ALIGNMENT * DIRECT_ALIGNMENT
+            try:
+                count = os.preadv(descriptor, [view[:window]], aligned)
+            except InterruptedError:
+                continue
+            if count <= delta:
+                break
+            take = min(payload, count - delta)
+            data.extend(view[delta:delta + take])
+            offset += take
+            length -= take
+    finally:
+        view.release()
+    return bytes(data)
+
+
+def file_identity_path(path, *, follow_symlinks=True):
+    value = os.stat(path, follow_symlinks=follow_symlinks)
     return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
 
 
@@ -198,22 +245,20 @@ class RootSource:
         if (self.snapshot / MARKER).exists():
             raise ValueError("a metadata-only remote source cannot publish a checkpoint")
         self.files = {}
+        self._scratch = None
+        self._read_lock = threading.Lock()
         entries, metadata_bytes = [], 0
         try:
             for path in sorted(self.snapshot.rglob("*")):
                 if not path.is_file():
                     continue
                 name = relative_name(path.relative_to(self.snapshot).as_posix())
-                descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-                held = HeldFile(path, descriptor, file_identity(descriptor), name)
+                held = self._open(path, name)
                 self.files[name] = held
-                # Selective reads release their completed ranges; read-ahead outside those ranges
-                # would remain cached in the same DRAM needed by the integrated GPU.
-                os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_RANDOM)
                 size = held.identity[2]
                 header = None
                 if name.endswith(".safetensors"):
-                    prefix = os.pread(descriptor, 8, 0)
+                    prefix = self._read(held, 0, 8)
                     header = 8 + int.from_bytes(prefix, "little")
                     if len(prefix) != 8 or not 8 < header <= min(size, (100 << 20) + 8):
                         raise ValueError(f"invalid safetensors source header: {name}")
@@ -223,12 +268,13 @@ class RootSource:
                     raise ValueError("checkpoint metadata and headers exceed the bounded admission budget")
                 digest = hashlib.sha256()
                 for offset in range(0, extent, BLOCK_BYTES):
-                    data = os.pread(descriptor, min(BLOCK_BYTES, extent - offset), offset)
-                    if len(data) != min(BLOCK_BYTES, extent - offset):
+                    length = min(BLOCK_BYTES, extent - offset)
+                    data = self._read(held, offset, length)
+                    if len(data) != length:
                         raise ValueError("checkpoint metadata read was truncated")
                     digest.update(data)
                 held.validate()
-                release_read_pages(descriptor)
+                release_read_pages(held.descriptor)
                 entries.append(dict(path=name, bytes=size, header_bytes=header, sha256=digest.hexdigest()))
             self.catalog = dict(repository=checkpoint.repository, revision=checkpoint.revision,
                                 name=self.snapshot.name, files=entries)
@@ -238,14 +284,64 @@ class RootSource:
             self.close()
             raise
 
+    def _open(self, path, name):
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        direct_flag = getattr(os, "O_DIRECT", 0)
+        direct = False
+        descriptor = None
+        if direct_flag:
+            try:
+                descriptor = os.open(path, flags | direct_flag)
+            except OSError as error:
+                if error.errno not in _DIRECT_UNSUPPORTED:
+                    raise
+            else:
+                direct = True
+        try:
+            if descriptor is None:
+                descriptor = os.open(path, flags)
+            # Selective reads release their completed ranges; read-ahead outside those ranges
+            # would remain cached in the same DRAM needed by the integrated GPU.
+            os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_RANDOM)
+            if direct:
+                try:
+                    _direct_read(descriptor, self._scratch_buffer(), 0, DIRECT_ALIGNMENT)
+                except OSError as error:
+                    if error.errno not in _DIRECT_UNSUPPORTED:
+                        raise
+                    os.close(descriptor)
+                    descriptor = None
+                    direct = False
+                    descriptor = os.open(path, flags)
+                    os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_RANDOM)
+            # Cache the snapshot link target so validation does not re-walk it on every read.
+            resolved = path.resolve(strict=True)
+            return HeldFile(path, descriptor, file_identity(descriptor), name,
+                            resolved, file_identity_path(path, follow_symlinks=False), direct)
+        except BaseException:
+            if descriptor is not None:
+                os.close(descriptor)
+            raise
+
+    def _scratch_buffer(self):
+        if self._scratch is None and getattr(os, "O_DIRECT", 0):
+            self._scratch = mmap.mmap(-1, DIRECT_CHUNK)
+        return self._scratch
+
+    def _read(self, held, offset, length):
+        if held.direct:
+            with self._read_lock:
+                return _direct_read(held.descriptor, self._scratch_buffer(), offset, length)
+        return os.pread(held.descriptor, length, offset)
+
     def read(self, name, offset, width, rows=1, stride=0):
         held = self.files[relative_name(name)]
         extent = row_extent(held.identity[2], offset, width, rows, stride)
         held.validate()
-        raw = os.pread(held.descriptor, extent, offset)
+        raw = self._read(held, offset, extent)
         if len(raw) != extent:
             raise ConnectionError("checkpoint source read was truncated")
-        held.validate()
+        held.validate_descriptor()
         result = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
         release_read_pages(held.descriptor, offset, extent)
         return result
@@ -255,6 +351,9 @@ class RootSource:
             release_read_pages(held.descriptor)
             os.close(held.descriptor)
         self.files.clear()
+        if self._scratch is not None:
+            self._scratch.close()
+            self._scratch = None
 
 
 class SourceServer:

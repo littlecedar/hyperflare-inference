@@ -6,6 +6,8 @@
 
 from array import array
 from contextlib import contextmanager
+import errno
+import fcntl
 import json
 import os
 import queue
@@ -183,7 +185,7 @@ def test_calibration_prefetch_preserves_values_empty_tensors_and_budget(tmp_path
 
 
 def test_source_disables_read_ahead_before_serving_selective_ranges(tmp_path, monkeypatch):
-    advise, read = os.posix_fadvise, os.pread
+    advise, pread, preadv = os.posix_fadvise, os.pread, os.preadv
     random_access = set()
     reads = []
 
@@ -192,18 +194,97 @@ def test_source_disables_read_ahead_before_serving_selective_ranges(tmp_path, mo
             random_access.add(descriptor)
         return advise(descriptor, offset, length, advice)
 
-    def pread(descriptor, length, offset):
+    def buffered(descriptor, length, offset):
         assert descriptor in random_access
         reads.append((descriptor, length, offset))
-        return read(descriptor, length, offset)
+        return pread(descriptor, length, offset)
+
+    def direct(descriptor, buffers, offset, flags=0):
+        assert descriptor in random_access
+        reads.append((descriptor, sum(len(buffer) for buffer in buffers), offset))
+        return preadv(descriptor, buffers, offset, flags)
 
     monkeypatch.setattr(os, "posix_fadvise", fadvise)
-    monkeypatch.setattr(os, "pread", pread)
+    monkeypatch.setattr(os, "pread", buffered)
+    monkeypatch.setattr(os, "preadv", direct)
     with connected(tmp_path) as (client, server, start):
         assert {held.descriptor for held in server.source.files.values()} == random_access
         assert client.read("weights.safetensors", start, 8, 2, 16) == bytes((*range(8), *range(16, 24)))
         assert reads
         assert client.stats == server.stats
+
+
+def test_root_source_reads_unaligned_ranges_through_direct_descriptors(tmp_path):
+    direct = getattr(os, "O_DIRECT", 0)
+    if not direct:
+        pytest.skip("platform has no O_DIRECT")
+    with connected(tmp_path) as (client, server, start):
+        held = server.source.files["weights.safetensors"]
+        if not held.direct:
+            pytest.skip("filesystem rejects O_DIRECT reads")
+        assert fcntl.fcntl(held.descriptor, fcntl.F_GETFL) & direct
+        raw = (tmp_path / "original" / "weights.safetensors").read_bytes()
+        size = len(raw)
+        cases = [(start + 3, 5, 2, 7), (start + 4088, 8, 3, 16),
+                 (size - 4096 - 5, 3, 1, 0), (size - 1, 1, 1, 0)]
+        for offset, width, rows, stride in cases:
+            extent = (rows - 1) * stride + width
+            assert 0 <= offset and offset + extent <= size
+            expected = b"".join(raw[offset + index * stride:offset + index * stride + width]
+                                for index in range(rows))
+            assert client.read("weights.safetensors", offset, width, rows, stride) == expected
+
+
+def test_root_source_falls_back_when_direct_reads_are_unsupported(tmp_path, monkeypatch):
+    direct = getattr(os, "O_DIRECT", 0)
+    if not direct:
+        pytest.skip("platform has no O_DIRECT")
+    preadv = os.preadv
+
+    def unsupported(descriptor, buffers, offset, flags=0):
+        if fcntl.fcntl(descriptor, fcntl.F_GETFL) & direct:
+            raise OSError(errno.EINVAL, "unsupported")
+        return preadv(descriptor, buffers, offset, flags)
+
+    monkeypatch.setattr(os, "preadv", unsupported)
+    with connected(tmp_path) as (client, server, start):
+        held = server.source.files["weights.safetensors"]
+        assert not held.direct
+        assert not fcntl.fcntl(held.descriptor, fcntl.F_GETFL) & direct
+        assert client.read("weights.safetensors", start + 1, 2, 4, 8) == bytes((1, 2, 9, 10, 17, 18, 25, 26))
+
+
+def test_cached_snapshot_link_validation_detects_link_and_target_changes(tmp_path):
+    original = tmp_path / "original"
+    start = checkpoint(original)
+    blob = tmp_path / "blob.safetensors"
+    blob.write_bytes((original / "weights.safetensors").read_bytes())
+    link = original / "weights.safetensors"
+    link.unlink()
+    link.symlink_to(os.path.relpath(blob, original))
+    description = SimpleNamespace(repository=str(original), revision="immutable")
+    root = transport.RootSource(original, description)
+    try:
+        held = root.files["weights.safetensors"]
+        assert held.resolved == blob.resolve()
+        assert root.read("weights.safetensors", start, 4) == bytes(range(4))
+        replacement = tmp_path / "replacement.safetensors"
+        replacement.write_bytes(blob.read_bytes())
+        os.replace(replacement, blob)
+        with pytest.raises(RuntimeError, match="checkpoint source changed after admission: weights.safetensors"):
+            root.read("weights.safetensors", start, 4)
+    finally:
+        root.close()
+    other = tmp_path / "other.safetensors"
+    other.write_bytes(blob.read_bytes())
+    root = transport.RootSource(original, description)
+    try:
+        link.unlink()
+        link.symlink_to(os.path.relpath(other, original))
+        with pytest.raises(RuntimeError, match="checkpoint source changed after admission: weights.safetensors"):
+            root.read("weights.safetensors", start, 4)
+    finally:
+        root.close()
 
 
 def test_headers_and_file_sources_require_the_scoped_owner(tmp_path):
