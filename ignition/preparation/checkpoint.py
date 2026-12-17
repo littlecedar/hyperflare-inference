@@ -115,15 +115,16 @@ def _read_header(path: Path, shard: str) -> tuple[ShardMetadata, dict[str, Tenso
         if len(prefix) != 8 or length == 0 or length > 100 << 20 or length > size - 8 or len(raw) != length:
             raise CheckpointError(f"{shard}: invalid remote safetensors header")
     else:
-        with path.open("rb", buffering=0) as source:
-            size = os.fstat(source.fileno()).st_size
-            prefix = source.read(8)
+        from .checkpoint_source import header_reader
+
+        with header_reader(path) as (size, read):
+            prefix = read(0, 8)
             if len(prefix) != 8:
                 raise CheckpointError(f"{shard}: truncated safetensors length")
             length = int.from_bytes(prefix, "little")
             if length == 0 or length > 100 << 20 or length > size - 8:
                 raise CheckpointError(f"{shard}: invalid safetensors header length")
-            raw = source.read(length)
+            raw = read(8, length)
             if len(raw) != length:
                 raise CheckpointError(f"{shard}: truncated safetensors header")
     header = _parse_json(raw, shard)
