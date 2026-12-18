@@ -12,7 +12,43 @@ import torch
 
 from ignition.preparation.aot import (
     BindingMismatch, BoundForward, StorageBackend, _guard_code_cache, _load_inductor,
+    aot_forward,
 )
+
+
+@torch.library.custom_op("flare_test_guard_handles::add_handle", mutates_args=())
+def _add_handle(x: torch.Tensor, handles: list[int]) -> torch.Tensor:
+    return x + float(handles[0])
+
+
+@_add_handle.register_fake
+def _add_handle_fake(x, handles):
+    return torch.empty_like(x)
+
+
+class _SelectorHandleLayer:
+    def __init__(self):
+        self.attention = _SelectorHandleAttention()
+
+
+class _SelectorHandleAttention:
+    def __init__(self):
+        self.concurrent_query = _SelectorHandleQuery()
+
+
+class _SelectorHandleQuery:
+    def __init__(self):
+        self.selector_handles = None
+
+
+class _SelectorHandleOwner:
+    def __init__(self, value, handle):
+        self.value = value
+        self.layer = _SelectorHandleLayer()
+        self.layer.attention.concurrent_query.selector_handles = [handle]
+
+    def __call__(self):
+        return _add_handle(self.value, self.layer.attention.concurrent_query.selector_handles)
 
 
 class GuardedForward:
@@ -212,3 +248,13 @@ def test_finalization_releases_portable_owners_and_retains_live_checks(tmp_path,
     assert callback_ref() is None
     assert all(reference() is None for reference in execution_refs)
     assert type(forward) is GuardedForward
+
+
+def test_selector_handle_list_guard_accepts_another_layer_owner():
+    value = torch.zeros(4)
+    first = _SelectorHandleOwner(value, 39376)
+    artifact = aot_forward(first, options={"compile_threads": 1})
+    second = _SelectorHandleOwner(value, 17)
+
+    assert artifact.guard_check(second)
+    torch.testing.assert_close(artifact(second), torch.full((4,), 17.0))
