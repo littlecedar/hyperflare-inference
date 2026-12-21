@@ -417,10 +417,9 @@ an explicit KV cap `kv_cache_limit: 10485760` (10,485,760 tokens = 81,920 KV
 pages, matching the previous c10 KV capacity). The plugin also accepts
 `embedding_table_storage: hybrid`, but one logical table costs 22.89 GiB per
 rank to promote, above the safe headroom measured at c10, so the recipe stays
-on `disk`. The 2026-12-19 row-cache sweep, the 2026-12-20 Engram RAM A/B sweep
-that retained these settings, and the hybrid geometry check are in
-[FLARE-ENGRAM-CACHE-IMPACT.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-IMPACT.md), and the deterministic
-cache-profile sweep is in
+on `disk`. The 2026-12-19 row-cache impact sweep, the 2026-12-20 Engram RAM A/B
+sweep that retained these settings, the hybrid geometry check, and the
+deterministic cache-profile sweeps are in
 [FLARE-ENGRAM-CACHE-PROFILE.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-PROFILE.md); those sweeps and
 the geometry check were measured at `max_num_seqs: 10`, before the shipped
 recipe was raised to 16.
@@ -745,7 +744,7 @@ The ten-leg row-cache sweep was measured at `max_num_seqs: 10` and
 `kv_cache_limit: 10485760` after the 2026-12-21 deterministic sweep in
 [FLARE-ENGRAM-CACHE-PROFILE.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-PROFILE.md);
 the sweep tables stay labeled c10). It is in
-[FLARE-ENGRAM-CACHE-IMPACT.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-IMPACT.md); it retained `1GiB`
+[FLARE-ENGRAM-CACHE-PROFILE.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-PROFILE.md#self-repeating-workload-impact-sweep-t28); it retained `1GiB`
 for the self-repeating workload and records the steered-refusal findings as a
 pre-shipping risk.
 The sweep measured throughput on the primary unsteered name
@@ -779,7 +778,7 @@ baseline context, not a controlled GLP comparison: slots (32 vs 10), row cache
 (16GiB vs 1GiB), and upstream core/image differ. The run also dipped below the
 t28 12 GiB `MemAvailable` safety floor with no swap growth or OOM, and its
 probe returned `rc=9` for those safety rows only. Details and provenance are in
-[FLARE-ENGRAM-CACHE-IMPACT.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-IMPACT.md)
+[FLARE-ENGRAM-CACHE-PROFILE.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-PROFILE.md#official-non-glp-flare-baseline-comparison-2026-12-19)
 §Official non-GLP Flare baseline comparison.
 
 ## Declined updates
