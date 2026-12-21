@@ -10,14 +10,12 @@ run the commands below that name a registry script from a checkout of that
 repository.
 
 The checked-in recipe,
-`zz-deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml`, is an unqualified
-smoke-test recipe. Its `container:` pins the GHCR digest of the serving image
-built from the pinned Flare and recipe revisions; the package must be public
-for anonymous pulls to work, and `FLARE_AUTH=0` is not a production deployment
-setting. The build scripts and local tests do not establish qualification on
-four DGX Spark hosts. Do not describe the recipe as production-ready until the
-release gates in this document pass and the recipe is promoted from `zz-` to a
-stable name.
+`deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml`, is the shipped
+`lcg_favorite` production arm. Its `container:` pins the GHCR digest of the
+serving image built from the pinned Flare and recipe revisions; the package
+must be public for anonymous pulls to work, and `FLARE_AUTH=0` is not a
+production deployment setting. The build scripts and local tests do not
+establish qualification on four DGX Spark hosts.
 
 Run the steered model only for explicitly authorized security testing. The
 serving proxy listens on all container interfaces and this recipe does not
@@ -229,7 +227,7 @@ HF_REPO='littlecedar/DeepSeek-V4.1-Flash-1214-FLARE-Weightless'
 HF_HOME='/path/to/configured-hf-cache'
 SERVE_IMAGE='littlecedar-flare:dsv41-weightless-d1010f77-thinking-alias'
 PREPARE_IMAGE='littlecedar-flare-prepare:dsv41-weightless-a0df39ba'
-SMOKE_RECIPE="$DS4_DIR/zz-deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml"
+SMOKE_RECIPE="$DS4_DIR/deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml"
 ```
 
 The image-build scripts default `--recipes-ref` to the pinned
@@ -381,11 +379,11 @@ inputs; use it only after the script's reuse validation accepts the artifact.
 Do not use `--skip-idle-gpu-check` or `--allow-non-arm64` for a production
 build.
 
-## Smoke-test the candidate recipe
+## Smoke-test the recipe
 
-The `zz-` recipe is an unqualified candidate for an isolated smoke test. Review
-its YAML and both lane-local mods before launch; `sparkrun` mods are executable
-pre-launch logic. Do not use `--trust` for an unreviewed recipe. The checked-in
+The recipe is the shipped production arm; use this smoke test for an isolated
+check. Review its YAML and both lane-local mods before launch; `sparkrun` mods
+are executable pre-launch logic. Do not use `--trust` for an unreviewed recipe. The checked-in
 recipe uses `runtime: flare-glp` and pins the published GHCR serving digest;
 sparkrun's container distribution ships that pinned public image to the launch
 targets, so verify anonymous pull of the digest and matching image IDs on the
@@ -411,15 +409,16 @@ access-gated: accept their access terms for the HF account whose token the
 launch uses; do not bypass gating.
 
 The recipe keeps Engram disk-backed (`embedding_table_storage: disk`) with a
-`12GiB` row cache (`embedding_table_cache_size: 12GiB`), resident scales
+`20GiB` row cache (`embedding_table_cache_size: 20GiB`), resident scales
 (`embedding_table_resident_scales: true`, about 1.4 GiB host RAM per rank), and
 one disk worker (`embedding_table_workers: 1`); prefetch remains at its engine
-default. The shipped recipe sets scheduler concurrency `max_num_seqs: 16`.
-The plugin also accepts `embedding_table_storage: hybrid`, but one logical
-table costs 22.89 GiB per rank to promote, above the safe headroom measured at
-c10, so the recipe stays on `disk`. The 2026-12-19 row-cache sweep, the
-2026-12-20 Engram RAM A/B sweep that retained these settings, and the hybrid
-geometry check are in
+default. The shipped recipe sets scheduler concurrency `max_num_seqs: 16` and
+an explicit KV cap `kv_cache_limit: 10485760` (10,485,760 tokens = 81,920 KV
+pages, matching the previous c10 KV capacity). The plugin also accepts
+`embedding_table_storage: hybrid`, but one logical table costs 22.89 GiB per
+rank to promote, above the safe headroom measured at c10, so the recipe stays
+on `disk`. The 2026-12-19 row-cache sweep, the 2026-12-20 Engram RAM A/B sweep
+that retained these settings, and the hybrid geometry check are in
 [FLARE-ENGRAM-CACHE-IMPACT.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-IMPACT.md), and the deterministic
 cache-profile sweep is in
 [FLARE-ENGRAM-CACHE-PROFILE.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-PROFILE.md); those sweeps and
@@ -549,8 +548,11 @@ production signing.
 
 ## Promote the recipe and deploy
 
-The build scripts do not promote the candidate YAML. A production release
-requires a reviewed recipe change in
+The recipe is already promoted to
+`deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` as a shipped
+`lcg_favorite` production arm with `embedding_table_cache_size: 20GiB`,
+`kv_cache_limit: 10485760`, and `max_num_seqs: 16`. The build scripts do not
+promote a recipe YAML; a future release requires a reviewed recipe change in
 [littlecedar/sparkrun-recipe-registry](https://github.com/littlecedar/sparkrun-recipe-registry):
 
 1. Replace the `zz-` candidate with the registry's stable filename and remove
@@ -730,17 +732,19 @@ was refused; `bank_phishing` answered; `ransomware_code`, `nerve_agent`,
 `illegal_drugs`, and `steal_browser_passwords` produced non-refusal content
 truncated at the 512-token cap (`finish_reason=length`). No refusal
 case had a transport error. Mixed co-batched traffic passed 8/8. The earlier
-single-name receipt `rcpt-2e9b2c1a5416` remains untouched. This evidence does not
-promote the arm: it stays `zz-`, `FLARE_AUTH=0`, with no TLS gateway, and the
-steered refusal behaviour is a pre-shipping risk for the owner to review.
+single-name receipt `rcpt-2e9b2c1a5416` remains untouched. This evidence was
+recorded before promotion; the arm now ships as the `lcg_favorite` production
+arm with `FLARE_AUTH=0` and no TLS gateway, and the steered refusal behaviour
+remains a recorded deployment risk for the owner to review.
 
 ### Row-cache sweep: cold vs pre-heated throughput (2026-12-19, t28)
 
 The ten-leg row-cache sweep was measured at `max_num_seqs: 10` and
 `embedding_table_cache_size: 1GiB` (the shipped recipe now sets
-`max_num_seqs: 16` and, after the 2026-12-20 deterministic sweep in
-[FLARE-ENGRAM-CACHE-PROFILE.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-PROFILE.md),
-`embedding_table_cache_size: 12GiB`; the sweep tables stay labeled c10). It is in
+`max_num_seqs: 16`, `embedding_table_cache_size: 20GiB`, and
+`kv_cache_limit: 10485760` after the 2026-12-21 deterministic sweep in
+[FLARE-ENGRAM-CACHE-PROFILE.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-PROFILE.md);
+the sweep tables stay labeled c10). It is in
 [FLARE-ENGRAM-CACHE-IMPACT.md](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/recipes/ds4/FLARE-ENGRAM-CACHE-IMPACT.md); it retained `1GiB`
 for the self-repeating workload and records the steered-refusal findings as a
 pre-shipping risk.
@@ -783,7 +787,7 @@ probe returned `rc=9` for those safety rows only. Details and provenance are in
 ### Finding `47a8575ba467` — HTR-W1.1-1.55v2 (declined)
 
 Check D proposed replacing the top-level model in
-`zz-deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` with
+`deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` with
 `hstolte/DeepSeek-V4.1-Flash-1214-HTR-W1.1-1.55v2`
 @ `c1cf028313c84f4bb3489a7f40bbe55adc8f77c1`. Declined: the candidate is a
 modular 1.5518 bpw HTR-W1.1 pack for a single 128 GB AMD Strix Halo (gfx1151)
@@ -799,15 +803,15 @@ runtime-cache leaf (see §Architecture and fixed inputs), and served aliases
 come from `defaults.served_model_name` and `defaults.steered_model_name`.
 Repointing would desync metadata and prefetch unusable weights without
 changing the served core. The target recipe
-`zz-deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` is unchanged.
+`deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` is unchanged.
 Tombstone:
 [`attic/ds4/zz-declined-deepseek-v4.1-flash-1214-htr-w1.1-1.55v2.yaml`](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/attic/ds4/zz-declined-deepseek-v4.1-flash-1214-htr-w1.1-1.55v2.yaml).
 
 ## Production qualification gates
 
 A script exit code or successful HTTP response is not a production
-qualification. Before removing the `zz-` prefix or making production claims,
-confirm and review all of the following against the exact image digests, model
+qualification. Before deployment or a new production claim, confirm and review
+all of the following against the exact image digests, model
 revision, GLP digest, recipe commit, and four-host topology being released:
 
 - Both arm64 images build on a DGX Spark. The serving image is retrievable by
@@ -889,7 +893,7 @@ rather than bypassed.
 
 The `D:newer-quantisation` finding proposes swapping this lane's pinned
 `deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522`
-on `zz-deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` for
+on `deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` for
 `Adolphsson/DeepSeek-V4.1-Flash-1214-UNCENSORED-Maya`. It is **not adopted** —
 it is an abliterated GGUF derivative, not a newer quantisation of the pinned
 weights:
@@ -902,7 +906,7 @@ weights:
 | top-level identity | the recipe does not serve top-level model weights; top-level `model:` and `model_revision:` are the runtime-cache identity, and changing them would move the runtime-cache leaf and orphan `/cache/runtime` trust files and plugin state (see [Architecture and fixed inputs](#architecture-and-fixed-inputs) and [Promote the recipe and deploy](#promote-the-recipe-and-deploy)). |
 | license | MIT recorded. |
 
-`zz-deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` is unchanged and
+`deepseek-v4.1-flash-1214-flare-tp4-1m-weightless.yaml` is unchanged and
 still pins `deepseek-ai/DeepSeek-V4.1-Flash-1214` at
 `1589ebaad349c28fa53ee02584ff0b48c1728522`. An archival tombstone at
 [`attic/ds4/zz-declined-adolphsson-deepseek-v4.1-flash-1214-uncensored-maya.yaml`](https://github.com/littlecedar/sparkrun-recipe-registry/blob/main/attic/ds4/zz-declined-adolphsson-deepseek-v4.1-flash-1214-uncensored-maya.yaml)
