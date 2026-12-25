@@ -209,6 +209,96 @@ def test_create_roce_runtime_opens_the_devices_the_host_configuration_selects(mo
         collectives.create_roce_runtime(**capacities)
 
 
+def test_create_roce_runtime_forwards_configured_spin_limit_and_ignores_env(monkeypatch):
+    from ignition.cli import environment
+    from ignition.components import roce as roce_pkg
+    from ignition.components.roce.roce_oneshot import DEFAULT_SPIN_LIMIT
+    from ignition.preparation import collectives
+
+    recorded = {}
+
+    class _AllReduce:
+        def __init__(self, *, spin_limit=None, **kwargs):
+            recorded["spin_limit"] = spin_limit
+
+    monkeypatch.setitem(sys.modules, "flare_heliopause", SimpleNamespace(roce_gid_index=lambda: 3))
+    monkeypatch.setattr(roce_pkg, "AllReduce", _AllReduce)
+    monkeypatch.setattr(environment, "_roce_devices", ())
+    monkeypatch.setattr(environment, "_roce_traffic_class", 0)
+    monkeypatch.setenv("B12X_ROCE_SPIN_LIMIT", "42")
+    capacities = dict(group=None, device="cpu", max_tokens=16, pipe_tokens=16, hidden_size=128, gather_bytes=128)
+
+    collectives.create_roce_runtime(**capacities)
+    assert recorded["spin_limit"] == DEFAULT_SPIN_LIMIT == 20_000_000
+    collectives.create_roce_runtime(**capacities, spin_limit=123_456_789)
+    assert recorded["spin_limit"] == 123_456_789
+
+    for bad, error in (
+        (True, TypeError),
+        (1.5, TypeError),
+        ("1", TypeError),
+        (0, ValueError),
+        (1 << 32, ValueError),
+    ):
+        with pytest.raises(error, match="spin_limit"):
+            collectives.create_roce_runtime(**capacities, spin_limit=bad)
+
+
+def test_roce_oneshot_constructor_validates_spin_limit():
+    from ignition.components.roce.roce_oneshot import DEFAULT_SPIN_LIMIT, RoceOneshotAllReduce
+
+    assert DEFAULT_SPIN_LIMIT == 20_000_000
+    for bad, error in (
+        (True, TypeError),
+        (1.5, TypeError),
+        ("1", TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+        (1 << 32, ValueError),
+    ):
+        with pytest.raises(error, match="spin_limit"):
+            RoceOneshotAllReduce(exchange_group=None, device="cpu", spin_limit=bad)
+
+
+def test_roce_launch_arguments_use_configured_spin_limit():
+    import torch
+    from ignition.components.roce.roce_oneshot import RoceOneshotAllReduce
+
+    rt = object.__new__(RoceOneshotAllReduce)
+    rt.world_size = 4
+    rt._pipe_chunk_packs = 32
+    rt._layout = SimpleNamespace(
+        max_chunks=8, pipe_send_off=0, pipe_recv_off=0, pipe_flag_off=0, shard_cap=4096,
+    )
+    rt._region = torch.empty(4096, dtype=torch.uint8)
+    rt._order_stream = lambda capturing: None
+    rt._ctrl_base = rt._epoch_address = rt._pipe_counter_address = rt._poison_address = 0
+    rt._recv_base = rt._flag_base = rt._send_base = 0
+    rt._slot_bytes = 4096
+    rt._pipe_blocks = 4
+    rt._threads = 32
+    rt._blocks = 1
+    rt._counter_addresses = lambda gb: (0, 0)
+    rt.check_health = lambda: None
+    rt.spin_limit = 123_456_789
+
+    pipelined = []
+    inp = torch.empty(64, dtype=torch.uint8)
+    out = torch.empty(64, dtype=torch.uint8)
+    rt._launch_pipelined(lambda *args, **kwargs: pipelined.append(args), inp, out, 64, False)
+    assert pipelined[-1][14] == 123_456_789
+
+    gathered = []
+    rt._launch_gather(
+        lambda *args, **kwargs: gathered.append(args), 0, 0, 64, 1,
+    )
+    assert gathered[-1][14] == 123_456_789
+
+    rt.spin_limit = 987_654_321
+    rt._launch_pipelined(lambda *args, **kwargs: pipelined.append(args), inp, out, 64, False)
+    assert pipelined[-1][14] == 987_654_321
+
+
 def test_roce_components_do_not_read_ambient_env_switches(monkeypatch):
     from ignition.components.roce import _proxy, roce_oneshot
 
@@ -412,6 +502,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
     bf16_512k = torch.empty((64, 4096), dtype=torch.bfloat16)  # 512 KiB
     rt._run_prepared_all_reduce(bf16_512k, prepared=prepared, out=torch.empty_like(bf16_512k), stream=None)
     assert len(ring2_calls) == 1 and len(calls) == 0
+    assert ring2_calls[-1][18] == rt.spin_limit
 
     bf16_640k = torch.empty((64, 5120), dtype=torch.bfloat16)  # 640 KiB -> ring2
     rt._run_prepared_all_reduce(bf16_640k, prepared=prepared, out=torch.empty_like(bf16_640k), stream=None)

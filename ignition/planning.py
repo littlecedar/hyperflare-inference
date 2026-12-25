@@ -304,6 +304,10 @@ class Plan:
         return self.parameters.roce_chain
 
     @property
+    def roce_spin_limit(self) -> int:
+        return self.parameters.roce_spin_limit
+
+    @property
     def prompt_logprobs(self) -> bool:
         return bool(self.parameters.prompt_logprobs and self.parameters.prompt_logprobs.enabled)
 

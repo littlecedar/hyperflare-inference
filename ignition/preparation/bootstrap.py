@@ -71,6 +71,10 @@ class BasePreparationConfig:
         return self.parameters.roce_chain
 
     @property
+    def roce_spin_limit(self) -> int:
+        return self.parameters.roce_spin_limit
+
+    @property
     def speculation(self) -> SpeculationParameters | None:
         return self.parameters.speculation
 

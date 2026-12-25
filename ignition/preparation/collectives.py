@@ -15,6 +15,8 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from ignition.components.roce._defaults import DEFAULT_SPIN_LIMIT, validate_spin_limit
+
 
 @dataclass(frozen=True)
 class _CollectiveTuningHeader:
@@ -92,7 +94,7 @@ def host_identity():
 
 
 def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, gather_bytes, core_storage=None,
-                        varlen_bytes=0, ring=False, ring_open=False):
+                        varlen_bytes=0, ring=False, ring_open=False, spin_limit=DEFAULT_SPIN_LIMIT):
     """Allocate RoCEnante for ranks on separate DGX Sparks: BF16 hidden reductions and logit gathers.
 
     One runtime serves every reduction and gather in rank-serial order. Reductions of up
@@ -104,12 +106,15 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
     With `core_storage`, the pinned region is core host storage at a recorded address and
     the runtime is registered for export, so a native rank can rebuild the transport over it.
     `varlen_bytes` sizes each rank's contribution to variable-length gathers; zero prepares none.
+    `spin_limit` is the serving peer-flag poll bound passed explicitly to the runtime and
+    captured into prepared graphs; it never reads the ambient environment.
     """
     import flare_heliopause
     from ignition.components import roce
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, pipe_tokens, hidden_size, gather_bytes)):
         raise ValueError("RoCE capacities must be positive integers")
+    spin_limit = validate_spin_limit(spin_limit)
     # Below this size the runtime always reduces one-shot (b12x's two-shot threshold is 1 or 2 MiB).
     nbytes = max(max_tokens * hidden_size * 2, 2 << 20)
     pipe_bytes = pipe_tokens * hidden_size * 2
@@ -161,7 +166,7 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                 gid_kwargs["hca_names"] = [name for name, _ in devices]
     runtime = roce.AllReduce(exchange_group=group, device=device, max_size=nbytes, max_gather_bytes=gather_bytes,
                              pipe_bytes=pipe_bytes, region_allocator=region,
-                             traffic_class=traffic_class,
+                             traffic_class=traffic_class, spin_limit=spin_limit,
                              **gid_kwargs,
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
@@ -169,12 +174,13 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         core_storage.transports.append(runtime)
     return runtime
 
-# RoCEnante kernels poll a peer's flag about once per microsecond and give up after this many
-# polls, so a dead peer surfaces as an error instead of a hung kernel. b12x's default of 20
-# million polls, about 20 s, suits serving. Compiled warmup's first pass builds and benchmarks each
-# forward's Triton kernels between collective launches, and the rank that compiled a forward meets
-# its kernels warm while its peer builds them, so one rank can trail the other by minutes within
-# one forward. Warmup waits about ten minutes instead; captured graphs keep the serving wait.
+# RoCEnante kernels poll a peer's flag about once per microsecond and give up after the configured
+# serving `spin_limit` polls, so a dead peer surfaces as an error instead of a hung kernel. The
+# preparation parameter defaults to 20 million polls, about 20 s. Compiled warmup's first pass
+# builds and benchmarks each forward's Triton kernels between collective launches, and the rank
+# that compiled a forward meets its kernels warm while its peer builds them, so one rank can trail
+# the other by minutes within one forward. Warmup waits about ten minutes instead; capture then
+# restores and records the configured serving limit.
 WARMUP_SPIN_LIMIT = 600_000_000
 
 
@@ -183,8 +189,8 @@ def warmup_wait(runtime, coordinator):
     """Widen `runtime`'s collective wait while compiled forwards warm on ranks spanning hosts.
 
     The wait is a RoCEnante launch argument, so the widened value applies to warmup launches
-    and the value restored on exit is what capture bakes into serving graphs. Runtimes without
-    a poll limit, such as PCIe reductions, are left unchanged.
+    and the configured serving value restored on exit is what capture bakes into serving graphs.
+    Runtimes without a poll limit, such as PCIe reductions, are left unchanged.
     """
     limit = None if runtime is None or coordinator is None or not coordinator.spans_hosts else getattr(
         runtime, "spin_limit", None)

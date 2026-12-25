@@ -26,6 +26,7 @@ import re
 from typing import Any, ClassVar
 
 from ignition.errors import UsageError
+from ignition.components.roce._defaults import DEFAULT_SPIN_LIMIT, MAX_SPIN_LIMIT
 
 AUTOTUNE_EFFORTS = ("off", "default", "audit")
 EXPLICIT_FLAGS_ATTR = "_explicit_flags"
@@ -1796,6 +1797,17 @@ class RecipeParameters(ParameterGroup):
         help="like --roce-ring for hosts cabled as a chain, with no link between the first and last rank",
         status_label=lambda v: "experimental RoCE chain (native neighbor relays, open ends)" if v else None,
     )
+    roce_spin_limit: int = param(
+        DEFAULT_SPIN_LIMIT,
+        flag="--roce-spin-limit",
+        group="multi-host tensor parallelism",
+        multi_host_only=True,
+        value_type=int,
+        min_value=1,
+        max_value=MAX_SPIN_LIMIT,
+        scope=ParameterScope.DEPLOYMENT,
+        help="peer-flag polls before a serving RoCEnante collective times out (~1 us per poll); captured into graphs",
+    )
     # Non-CLI execution parameters populated during planning so PreparationManifest
     # is built exclusively from RecipeParameters.
     tensor_parallel: int | None = param(None, cli=False, value_type=int, scope=ParameterScope.DEPLOYMENT, in_dict=False)
@@ -1878,6 +1890,10 @@ class RecipeParameters(ParameterGroup):
             raise UsageError(f"--autotune-effort must be one of {', '.join(AUTOTUNE_EFFORTS)}")
         if self.compile_workers is not None and (type(self.compile_workers) is not int or self.compile_workers < 1):
             raise UsageError("--compile-workers must be a positive integer")
+        if type(self.roce_spin_limit) is not int or not 1 <= self.roce_spin_limit <= MAX_SPIN_LIMIT:
+            raise UsageError(
+                f"--roce-spin-limit must be an integer from 1 through {MAX_SPIN_LIMIT}"
+            )
         concurrency_limit = (
             context.defaults.max_concurrency_limit
             if context.defaults is not None
@@ -1991,6 +2007,8 @@ class RecipeParameters(ParameterGroup):
 
         if self.autotune_effort:
             args.extend(["--autotune-effort", self.autotune_effort])
+        if self.roce_spin_limit != DEFAULT_SPIN_LIMIT:
+            args.extend(["--roce-spin-limit", str(self.roce_spin_limit)])
         if self.lock_gpu_clocks:
             args.append("--lock-gpu-clocks")
         if not self.compiled_forwards:

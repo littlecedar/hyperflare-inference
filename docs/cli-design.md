@@ -145,7 +145,8 @@ for all flags (`--prefill`, `--batches`, `--contexts`, `--verify-width`,
 
 Core `ignition` owns universal `RecipeParameters` (`--max-concurrency`,
 `--prefill-chunk-size`, `--autotune-effort`, `--compile-workers`,
-`--lock-gpu-clocks`, `--no-compile`, `--roce-ring`, `--roce-chain`) and the
+`--lock-gpu-clocks`, `--no-compile`, `--roce-ring`, `--roce-chain`,
+`--roce-spin-limit`) and the
 four Helios `GraphOperation` ABI groups (`SpeculationParameters`,
 `VisionParameters`, `PromptLogprobsParameters`, `MixedPrefillParameters`).
 Recipes declare model-specific groups directly; undeclared flags raise usage
@@ -884,7 +885,8 @@ recipe obligations, see [model development](model-development.md).
 ### Experimental RoCE ring configuration
 
 `ignition export` and `ignition debug-serve` accept `--roce-ring` or
-`--roce-chain` with `--ranks N`; `flare run`, `flare orbit run`, and
+`--roce-chain` with `--ranks N`, and `--roce-spin-limit N` sets the serving
+RoCEnante peer-flag poll bound captured into graphs; `flare run`, `flare orbit run`, and
 `flare orbit push` accept mutually exclusive `--roce-ring` or `--roce-chain`
 with optional `--roce-proxy` for multi-host cores (`flare run` and `flare orbit run` also accept
 explicit `--roce-hairpin`, mutually exclusive with `--roce-proxy`, so Orbit

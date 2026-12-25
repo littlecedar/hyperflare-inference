@@ -273,9 +273,12 @@ Key preparation constraints:
 - **Admission environment:** Rank zero sends the recipe's non-cache `B12X_*`
   `b12x_environment` settings during admission; each peer applies them with its local
   `kernel_cache` before importing preparation libraries.
-- **Warmup timeout widening:** RoCEnante collectives time out after ~20 seconds during
-  serving and captured graphs; preparation widens this wait to ~10 minutes during
-  compiled-forward warmup alone to tolerate first-use Triton compilation skew across ranks.
+- **Serving wait and warmup timeout widening:** `--roce-spin-limit N` configures the
+  RoCEnante peer-flag poll bound passed to the serving runtime and baked into captured
+  graphs (1 through 4294967295 polls, about 20 seconds at the default 20,000,000); the
+  ambient environment is not read. Preparation widens this wait to ~10 minutes during
+  compiled-forward warmup alone to tolerate first-use Triton compilation skew across ranks,
+  then restores the configured serving limit before capture.
 - **Fabric TCP checkpoint and export transport:** Each rank starts one native helper on CX7
   interfaces (using Flare from `PATH` or `flare-cli/target/release/flare`, 1..64 streams via
   `--transfer-streams`, default 8). Prefetch retains at most one 4 MiB payload per stream;

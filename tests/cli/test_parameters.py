@@ -303,6 +303,29 @@ def test_core_abi_validations_and_capacity_relief():
     assert "--max-concurrency" in msg or "--no-mtp" in msg or "--language-model-only" in msg
 
 
+def test_roce_spin_limit_defaults_bounds_and_base_config():
+    from ignition.components.roce._defaults import DEFAULT_SPIN_LIMIT, MAX_SPIN_LIMIT
+
+    recipes = _recipes()
+    alpha = recipes[0]
+    model = ResolvedModel(alpha, alpha.checkpoints[0])
+    assert RecipeParameters().roce_spin_limit == DEFAULT_SPIN_LIMIT == 20_000_000
+    assert BasePreparationConfig().roce_spin_limit == DEFAULT_SPIN_LIMIT
+
+    args = parse_args(["export", alpha.checkpoints[0].alias], recipes=recipes)
+    resolved = preparation.resolve_parameters(model, args)
+    assert resolved.roce_spin_limit == DEFAULT_SPIN_LIMIT
+    args = parse_args(["export", alpha.checkpoints[0].alias, "--roce-spin-limit", str(MAX_SPIN_LIMIT)], recipes=recipes)
+    resolved = preparation.resolve_parameters(model, args)
+    assert resolved.roce_spin_limit == MAX_SPIN_LIMIT
+    for bad in (0, -1, MAX_SPIN_LIMIT + 1):
+        args = parse_args(["export", alpha.checkpoints[0].alias, "--roce-spin-limit", str(bad)], recipes=recipes)
+        with pytest.raises(UsageError, match="--roce-spin-limit"):
+            preparation.resolve_parameters(model, args)
+    with pytest.raises(SystemExit):
+        parse_args(["export", alpha.checkpoints[0].alias, "--roce-spin-limit", "1.5"], recipes=recipes)
+
+
 def test_pure_manifest_emission_and_reproduction_args_round_trip(monkeypatch):
     monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
     recipes = _recipes()
@@ -310,7 +333,8 @@ def test_pure_manifest_emission_and_reproduction_args_round_trip(monkeypatch):
 
     for recipe, cli_flags in (
         (alpha, ["--max-concurrency", "8", "--alpha-mode", "auto", "--toy-compression", "native",
-                 "--language-model-only", "--prompt-logprobs", "--no-compile"]),
+                 "--language-model-only", "--prompt-logprobs", "--no-compile",
+                 "--roce-spin-limit", "123456789"]),
         (beta, ["--max-concurrency", "4", "--beta-override", "--mixed-prefill", "--no-mtp"]),
         (plain, ["--max-concurrency", "2", "--prefill-chunk-size", "2048", "--autotune-effort", "off"]),
     ):
@@ -342,6 +366,7 @@ def test_pure_manifest_emission_and_reproduction_args_round_trip(monkeypatch):
             assert by_key["language_model_only"].value.bool_value is True
             assert by_key["prompt_logprobs"].value.bool_value is True
             assert by_key["compiled_forwards"].value.bool_value is False
+            assert by_key["roce_spin_limit"].value.uint_value == 123456789
             assert "mixed_prefill" not in by_key
             assert "decode_override" not in by_key
 

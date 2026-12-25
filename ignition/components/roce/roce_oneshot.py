@@ -57,6 +57,7 @@ from . import (
     _twoshot_cute,
     _varlen_cute,
 )
+from ._defaults import DEFAULT_SPIN_LIMIT, MAX_SPIN_LIMIT, validate_spin_limit
 from ._oneshot_cute import PACK_BYTES, get_launcher
 from ._proxy import MAX_LANES, Layout, Proxy, load as _load_proxy_library
 from ._routes import MAX_RAILS, local_endpoints, plan_routes, relay_plan
@@ -123,9 +124,6 @@ MAX_HCAS = 4
 # Reliable queue pairs per rail. Two-shot and variable-length chunks rotate over them, so one peer
 # and rail keeps several QPs' writes in flight; one-shot uses the first.
 DEFAULT_LANES = 4
-# Polls of a peer flag before the kernel gives up (each poll is a system-scope
-# load of host memory, roughly a microsecond): about 20 s.
-DEFAULT_SPIN_LIMIT = 20_000_000
 _SLOT_ALIGNMENT = 4096
 _DTYPE_NAMES = {
     torch.float16: "float16",
@@ -556,9 +554,11 @@ class RoceOneshotAllReduce:
         on any other fabric it has no effect. Results are the same bit for bit either way. Every
         rank must select the same value.
 
-        ``spin_limit`` (default ``DEFAULT_SPIN_LIMIT``) bounds peer-flag polls
-        before a kernel faults. ``traffic_class`` (default ``0``) sets the IP
-        DSCP/ECN byte on every queue pair.
+        ``spin_limit`` (default ``DEFAULT_SPIN_LIMIT``, 1 through
+        ``MAX_SPIN_LIMIT``) bounds peer-flag polls before a kernel faults;
+        captured graphs embed the value configured for serving.
+        ``traffic_class`` (default ``0``) sets the IP DSCP/ECN byte on every
+        queue pair.
 
         ``ring=True`` connects only neighbors in rank order (2..16 ranks),
         forwarding other writes through bounded native RDMA mailboxes along
@@ -594,6 +594,7 @@ class RoceOneshotAllReduce:
             raise TypeError("ring and ring_open must be booleans")
         if type(ring_rsag_allreduce) is not bool:
             raise TypeError("ring_rsag_allreduce must be a boolean")
+        spin_limit = validate_spin_limit(spin_limit)
         if ring and ring_open:
             raise ValueError("ring and ring_open exclude each other")
         self.ring = ring
@@ -666,7 +667,7 @@ class RoceOneshotAllReduce:
         self._ring_ag_min_bytes = DEFAULT_RING_AG_MIN_BYTES
         self._ring_chunk_packs = DEFAULT_RING_CHUNK_BYTES // PACK_BYTES
         self.ring_rsag_allreduce = bool(ring_rsag_allreduce and self.ring_rs_ag)
-        self.spin_limit = int(spin_limit)
+        self.spin_limit = spin_limit
         self.traffic_class = int(traffic_class)
         self.lanes = DEFAULT_LANES if lanes is None else int(lanes)
         if not 1 <= self.lanes <= MAX_LANES:

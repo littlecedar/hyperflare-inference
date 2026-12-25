@@ -606,6 +606,7 @@ def test_select_rebuild_gpus_prefers_matching_fitting_gpus_and_rejects_mixed_arc
 
 
 def test_resolve_rebuild_parameters_clears_roce_flags_for_single_host_rebuild(tmp_path):
+    from ignition.components.roce._defaults import DEFAULT_SPIN_LIMIT
     from ignition.preparation.bootstrap import validate_host_topology
 
     recipe = _fixture_recipe()
@@ -613,7 +614,8 @@ def test_resolve_rebuild_parameters_clears_roce_flags_for_single_host_rebuild(tm
     cfg_path.write_text("")
     configuration = Configuration.load(cfg_path)
 
-    for roce_flag in ("roce_ring", "roce_chain"):
+    for roce_flag in ("roce_ring", "roce_chain", "roce_spin_limit"):
+        value = 123456789 if roce_flag == "roce_spin_limit" else True
         imp = _StubImporter(
             preparation={
                 "version": 1,
@@ -623,7 +625,7 @@ def test_resolve_rebuild_parameters_clears_roce_flags_for_single_host_rebuild(tm
                 "local_checkpoint": False,
                 "parameters": [
                     {"key": "max_concurrency", "scope": "deployment", "value": 8},
-                    {"key": roce_flag, "scope": "deployment", "value": True},
+                    {"key": roce_flag, "scope": "deployment", "value": value},
                 ],
             }
         )
@@ -632,6 +634,7 @@ def test_resolve_rebuild_parameters_clears_roce_flags_for_single_host_rebuild(tm
         assert resolved.multi_host is False
         assert resolved.roce_ring is False
         assert resolved.roce_chain is False
+        assert resolved.roce_spin_limit == DEFAULT_SPIN_LIMIT
         validate_host_topology(resolved.roce_ring, resolved.roce_chain, None)
 
 

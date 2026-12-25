@@ -11,6 +11,7 @@ from pathlib import Path
 import traceback
 
 from ignition import planning
+from ignition.components.roce._defaults import DEFAULT_SPIN_LIMIT
 from ignition.declaration import Checkpoint, Recipe
 from ignition.errors import CapacityError, FlareError, PreparationError, UsageError
 from ignition.parameters import ParameterContext, RecipeParameters, explicit_flags_from_args
@@ -205,8 +206,19 @@ def resolve_rebuild_parameters(
     else:
         resolved = base_params.resolve(args, host_config, model.checkpoint.alias, context)
         effective_explicit = context.explicit_flags
-    if resolved.multi_host or resolved.roce_ring or resolved.roce_chain:
-        resolved = replace(resolved, multi_host=False, roce_ring=False, roce_chain=False)
+    if (
+        resolved.multi_host
+        or resolved.roce_ring
+        or resolved.roce_chain
+        or resolved.roce_spin_limit != DEFAULT_SPIN_LIMIT
+    ):
+        resolved = replace(
+            resolved,
+            multi_host=False,
+            roce_ring=False,
+            roce_chain=False,
+            roce_spin_limit=DEFAULT_SPIN_LIMIT,
+        )
     resolved.validate(
         replace(
             context,

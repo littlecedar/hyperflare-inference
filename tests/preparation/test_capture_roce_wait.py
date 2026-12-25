@@ -7,14 +7,17 @@
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
+import pytest
+
 from ignition.preparation import capture
-from ignition.preparation.collectives import WARMUP_SPIN_LIMIT
+from ignition.preparation.collectives import WARMUP_SPIN_LIMIT, warmup_wait
 
 
-def test_compiled_warmup_widens_the_roce_wait_and_capture_keeps_the_serving_wait(monkeypatch):
+@pytest.mark.parametrize("serving", [80_000_000, 750_000_000])
+def test_compiled_warmup_widens_the_roce_wait_and_capture_keeps_the_serving_wait(monkeypatch, serving):
     waits = []
     stream = SimpleNamespace(wait_stream=lambda value: None, synchronize=lambda: None)
-    runtime = SimpleNamespace(spin_limit=20_000_000)
+    runtime = SimpleNamespace(spin_limit=serving)
 
     @contextmanager
     def capture_scope(*, stream):
@@ -50,5 +53,26 @@ def test_compiled_warmup_widens_the_roce_wait_and_capture_keeps_the_serving_wait
         session=SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext),
         device="cuda:0", stream=stream, pool=None, collective=runtime, coordinator=coordinator)
     assert graphs == {"decode": "graph"}
-    assert waits == [("warm", WARMUP_SPIN_LIMIT), ("capture", 20_000_000)]
-    assert runtime.spin_limit == 20_000_000
+    assert waits == [("warm", max(serving, WARMUP_SPIN_LIMIT)), ("capture", serving)]
+    assert runtime.spin_limit == serving
+
+
+def test_warmup_wait_restores_the_configured_serving_spin_limit():
+    configured = 80_000_000
+    runtime = SimpleNamespace(spin_limit=configured)
+    remote = SimpleNamespace(spans_hosts=True)
+    with warmup_wait(runtime, remote):
+        assert runtime.spin_limit == WARMUP_SPIN_LIMIT
+    assert runtime.spin_limit == configured
+
+    above = WARMUP_SPIN_LIMIT + 1_000_000
+    runtime.spin_limit = above
+    with warmup_wait(runtime, remote):
+        assert runtime.spin_limit == above
+    assert runtime.spin_limit == above
+
+    local = SimpleNamespace(spans_hosts=False)
+    runtime.spin_limit = configured
+    with warmup_wait(runtime, local):
+        assert runtime.spin_limit == configured
+    assert runtime.spin_limit == configured
