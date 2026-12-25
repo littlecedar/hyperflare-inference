@@ -24,8 +24,9 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use super::super::roce_fabric::MAX_DECODED_ENDPOINTS;
 use super::abi::{
-    CREDIT_AG, CREDIT_RS, HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_ONESHOT,
-    KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS,
+    CREDIT_AG, CREDIT_RS, HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_GATHER_SHARDS,
+    KIND_ONESHOT, KIND_REDUCE_SCATTER, KIND_RING_AG, KIND_RING_RS, KIND_RING_RSAG,
+    KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS,
     RING_CHUNK_BYTES, RING_COMPLETION, RING_WINDOW, RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE,
     ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_MAX_HCAS,
     ROCE_MAX_LANES, ROCE_MAX_PEERS, ROCE_MAX_RAILS, ROCE_RELAY_OPS, ROCE_RESERVE_OPS,
@@ -42,7 +43,107 @@ use super::verbs::{
 /// Bounded deadline for draining in-flight RDMA completions and relay mailboxes during rollover pause.
 const PAUSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Elapsed time after which one in-progress collective emits a single slow-op warning.
+const SLOW_OP_WARN_THRESHOLD: Duration = Duration::from_secs(5);
+
 const PSN_MASK: u32 = 0x00ff_ffff;
+
+fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        KIND_ONESHOT => "oneshot",
+        KIND_TWOSHOT => "two-shot",
+        KIND_VARLEN => "variable-length",
+        KIND_REDUCE_SCATTER => "reduce-scatter",
+        KIND_GATHER_SHARDS => "shard-gather",
+        KIND_RING2_STEP1 => "ring2-step1",
+        KIND_RING2_STEP2 => "ring2-step2",
+        KIND_RING_RS => "ring-rs",
+        KIND_RING_AG => "ring-ag",
+        KIND_RING_RSAG => "ring-rsag",
+        _ => "unknown",
+    }
+}
+
+/// Timing and progress context for one collective on the proxy worker thread.
+///
+/// `started` is when the proxy observed the operation's doorbell; `last_progress` is when it
+/// last posted a chunk or retired an outstanding write. Logging never changes proxy behaviour.
+struct OpWatch {
+    seq: u64,
+    kind: u32,
+    n_hca: usize,
+    n_rail: usize,
+    n_lane: usize,
+    started: Instant,
+    last_progress: Instant,
+    warned: bool,
+}
+
+impl OpWatch {
+    fn new(seq: u64, kind: u32, n_hca: usize, n_rail: usize, n_lane: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            seq,
+            kind,
+            n_hca,
+            n_rail,
+            n_lane,
+            started: now,
+            last_progress: now,
+            warned: false,
+        }
+    }
+
+    fn note_progress(&mut self) {
+        self.last_progress = Instant::now();
+    }
+
+    fn emit_slow(&mut self, detail: &str) {
+        if self.warned {
+            return;
+        }
+        let elapsed = self.started.elapsed();
+        if elapsed < SLOW_OP_WARN_THRESHOLD {
+            return;
+        }
+        self.warned = true;
+        eprintln!(
+            "RoCE proxy slow {} op {}: {}; elapsed {:.3}s, last progress {:.3}s ago, hcas {}, rails {}, lanes {}",
+            kind_name(self.kind),
+            self.seq,
+            detail,
+            elapsed.as_secs_f64(),
+            self.last_progress.elapsed().as_secs_f64(),
+            self.n_hca,
+            self.n_rail,
+            self.n_lane,
+        );
+    }
+
+    /// Emit the one slow-op warning when the threshold has passed, formatting `detail` only then.
+    fn check_slow(&mut self, detail: impl FnOnce() -> String) {
+        if self.warned || self.started.elapsed() < SLOW_OP_WARN_THRESHOLD {
+            return;
+        }
+        let detail = detail();
+        self.emit_slow(&detail);
+    }
+
+    /// Return a latched-error suffix naming elapsed time, progress, and HCA/lane geometry.
+    fn error_context(&mut self, detail: impl FnOnce() -> String) -> String {
+        let detail = detail();
+        self.emit_slow(&detail);
+        format!(
+            " ({}; elapsed {:.3}s, last progress {:.3}s ago, hcas {}, rails {}, lanes {})",
+            detail,
+            self.started.elapsed().as_secs_f64(),
+            self.last_progress.elapsed().as_secs_f64(),
+            self.n_hca,
+            self.n_rail,
+            self.n_lane,
+        )
+    }
+}
 
 fn random_psn() -> Result<u32, String> {
     let rng = SystemRandom::new();
@@ -1213,6 +1314,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         seq: u64,
         lane: usize,
         range: RemoteRange,
+        watch: &mut OpWatch,
     ) -> Result<(), ()> {
         let mut stripe_bytes = [0u32; ROCE_MAX_RAILS];
         let mut byte_offset = [0u64; ROCE_MAX_RAILS];
@@ -1266,23 +1368,152 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 }
                 progressed = true;
             }
-            if !progressed {
+            if progressed {
+                watch.note_progress();
+                watch.check_slow(|| self.paced_progress(p, lane, &posted, &stripe_bytes));
+            } else {
                 self.drain_all()?;
-                if self.load_ctrl_error() != 0 {
+                let err_seq = self.load_ctrl_error();
+                if err_seq != 0 {
+                    let context = watch
+                        .error_context(|| self.paced_progress(p, lane, &posted, &stripe_bytes));
                     self.status.set_error(format!(
-                        "RoCE paced write to rank {p} abandoned: kernel timed out"
+                        "RoCE paced write to rank {p} abandoned: kernel timed out at seq {err_seq} during {} op {}{context}",
+                        kind_name(watch.kind),
+                        watch.seq
                     ));
                     return Err(());
                 }
                 if !self.status.running.load(Ordering::Relaxed) {
+                    let context = watch
+                        .error_context(|| self.paced_progress(p, lane, &posted, &stripe_bytes));
                     self.status.set_error(format!(
-                        "RoCE proxy stopped during paced write to rank {p}"
+                        "RoCE proxy stopped during paced write to rank {p}{context}"
                     ));
                     return Err(());
                 }
+                watch.check_slow(|| self.paced_progress(p, lane, &posted, &stripe_bytes));
             }
         }
         Ok(())
+    }
+
+    fn outstanding_summary(&self) -> String {
+        let mut out = String::new();
+        for h in 0..self.n_hca {
+            for p in 0..self.world {
+                for l in 0..self.n_lane {
+                    let n = self.hcas[h].outstanding[p][l];
+                    if n == 0 {
+                        continue;
+                    }
+                    if !out.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&format!("hca {h} peer {p} lane {l}: {n}"));
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push_str("none");
+        }
+        out
+    }
+
+    fn two_shot_progress(
+        &self,
+        rs: u32,
+        ag: u32,
+        forwarding: usize,
+        forwarded: &[u32; ROCE_MAX_PEERS],
+        chunks: u32,
+    ) -> String {
+        let mut relay = String::new();
+        for s in 0..self.world {
+            if self.relay_to[s] >= 0 && forwarded[s] < chunks {
+                if !relay.is_empty() {
+                    relay.push_str(", ");
+                }
+                relay.push_str(&format!(
+                    "rank {s}->{} {}/{}",
+                    self.relay_to[s], forwarded[s], chunks
+                ));
+            }
+        }
+        if relay.is_empty() {
+            relay.push_str("none");
+        }
+        format!(
+            "rs {rs}/{chunks}, ag {ag}/{chunks}, forwarding {forwarding}, incomplete relay peers [{relay}], outstanding [{}]",
+            self.outstanding_summary()
+        )
+    }
+
+    fn ring_bidir_progress(
+        &self,
+        rs_sent: &[u32; ROCE_MAX_PEERS],
+        ag_fwd: &[[u32; ROCE_MAX_PEERS]; 2],
+        ag0_sent: u32,
+        chunks: u32,
+    ) -> String {
+        let mut rs = String::new();
+        for s in 0..(self.world - 1) {
+            if rs_sent[s] < chunks {
+                if !rs.is_empty() {
+                    rs.push_str(", ");
+                }
+                rs.push_str(&format!("step {s} {}/{}", rs_sent[s], chunks));
+            }
+        }
+        if rs.is_empty() {
+            rs.push_str("none");
+        }
+        let mut ag = String::new();
+        for s in 1..(self.world - 1) {
+            for dir in 0..2 {
+                let sent = ag_fwd[dir][s];
+                if sent < chunks {
+                    if !ag.is_empty() {
+                        ag.push_str(", ");
+                    }
+                    ag.push_str(&format!("dir {dir} step {s} {sent}/{chunks}"));
+                }
+            }
+        }
+        if ag.is_empty() {
+            ag.push_str("none");
+        }
+        format!(
+            "rs sent [{rs}], ag seed {ag0_sent}/{chunks}, ag forwarded [{ag}], outstanding [{}]",
+            self.outstanding_summary()
+        )
+    }
+
+    fn varlen_progress(&self, posted: u32, chunks: u32) -> String {
+        format!(
+            "posted {posted}/{chunks}, waiting ready_vl chunk {posted}, outstanding [{}]",
+            self.outstanding_summary()
+        )
+    }
+
+    fn paced_progress(
+        &self,
+        p: usize,
+        lane: usize,
+        posted: &[u32; ROCE_MAX_RAILS],
+        stripe_bytes: &[u32; ROCE_MAX_RAILS],
+    ) -> String {
+        let mut rails = String::new();
+        for k in 0..self.n_rail {
+            if !rails.is_empty() {
+                rails.push_str(", ");
+            }
+            rails.push_str(&format!("rail {k} {}/{}", posted[k], stripe_bytes[k]));
+        }
+        format!(
+            "paced write to rank {p} lane {lane}, rails [{rails}], outstanding [{}]",
+            self.outstanding_summary()
+        )
     }
 
     fn post_op(&mut self, seq: u64, nbytes: u32) -> Result<(), ()> {
@@ -1293,6 +1524,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             return Err(());
         }
         let slot = seq & 1;
+        let mut watch = OpWatch::new(seq, KIND_ONESHOT, self.n_hca, self.n_rail, self.n_lane);
         let send = unsafe {
             self.region
                 .add((self.send_off + slot * self.slot_bytes) as usize)
@@ -1330,6 +1562,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         seq,
                         0,
                         RemoteRange::Recv,
+                        &mut watch,
                     )?;
                 } else {
                     self.post_striped(
@@ -1343,6 +1576,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         RemoteRange::Recv,
                     )?;
                 }
+                watch.note_progress();
             }
         }
         self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
@@ -1447,6 +1681,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         chunk: u32,
         total: u32,
         chunk_packs: u32,
+        watch: &mut OpWatch,
     ) -> Result<(), ()> {
         let send = unsafe { self.region.add(self.pipe_send_off as usize) };
         let passes = if self.hairpin_pacing { 2 } else { 1 };
@@ -1484,6 +1719,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         seq,
                         lane,
                         RemoteRange::Tail,
+                        watch,
                     )?;
                 } else {
                     self.post_striped(
@@ -1595,8 +1831,11 @@ impl<B: VerbsBackend> ProxyCore<B> {
         true
     }
 
-    fn pipe_op_release(&mut self, seq: u64, what: &str) -> Result<(), ()> {
+    fn pipe_op_release(&mut self, watch: &mut OpWatch, what: &str) -> Result<(), ()> {
+        let seq = watch.seq;
         self.status.ops_posted.fetch_add(1, Ordering::Relaxed);
+        let mut last_pending = u32::MAX;
+        let mut polls = 0u64;
         loop {
             self.drain_all()?;
             let mut pending = 0u32;
@@ -1610,16 +1849,48 @@ impl<B: VerbsBackend> ProxyCore<B> {
             if pending == 0 {
                 break;
             }
+            if last_pending != u32::MAX && pending < last_pending {
+                watch.note_progress();
+                watch.check_slow(|| {
+                    format!(
+                        "pending {pending} writes, outstanding [{}]",
+                        self.outstanding_summary()
+                    )
+                });
+            }
+            last_pending = pending;
+            polls += 1;
+            if polls % 64 == 0 {
+                watch.check_slow(|| {
+                    format!(
+                        "pending {pending} writes, outstanding [{}]",
+                        self.outstanding_summary()
+                    )
+                });
+            }
             let err_seq = self.load_ctrl_error();
             if err_seq != 0 {
+                let context = watch.error_context(|| {
+                    format!(
+                        "pending {pending} writes, outstanding [{}]",
+                        self.outstanding_summary()
+                    )
+                });
                 self.status.set_error(format!(
-                    "{what} op {seq} abandoned: kernel timed out at seq {err_seq}"
+                    "{what} op {seq} abandoned: kernel timed out at seq {err_seq}{context}"
                 ));
                 return Err(());
             }
             if !self.status.running.load(Ordering::Relaxed) {
-                self.status
-                    .set_error(format!("RoCE proxy stopped releasing {what} op {seq}"));
+                let context = watch.error_context(|| {
+                    format!(
+                        "pending {pending} writes, outstanding [{}]",
+                        self.outstanding_summary()
+                    )
+                });
+                self.status.set_error(format!(
+                    "RoCE proxy stopped releasing {what} op {seq}{context}"
+                ));
                 return Err(());
             }
         }
@@ -1631,12 +1902,14 @@ impl<B: VerbsBackend> ProxyCore<B> {
     fn run_pipe_op(
         &mut self,
         seq: u64,
+        kind: u32,
         nbytes: u32,
         chunk_packs: u32,
         chunks: u32,
         phases: u32,
         mut credit: u32,
     ) -> Result<(), ()> {
+        let mut watch = OpWatch::new(seq, kind, self.n_hca, self.n_rail, self.n_lane);
         let total = nbytes / 16;
         let widest = (total + self.world as u32 - 1) / self.world as u32;
         if nbytes == 0
@@ -1673,7 +1946,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 && (credit & CREDIT_RS) == 0
                 && self.load_ctrl_ready_rs(rs as usize) == seq
             {
-                self.post_pipe_chunk(seq, 0, rs, total, chunk_packs)?;
+                self.post_pipe_chunk(seq, 0, rs, total, chunk_packs, &mut watch)?;
                 rs += 1;
                 posted = true;
             }
@@ -1681,7 +1954,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 && (credit & CREDIT_AG) == 0
                 && self.load_ctrl_ready_ag(ag as usize) == seq
             {
-                self.post_pipe_chunk(seq, 1, ag, total, chunk_packs)?;
+                self.post_pipe_chunk(seq, 1, ag, total, chunk_packs, &mut watch)?;
                 ag += 1;
                 posted = true;
             }
@@ -1698,6 +1971,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 }
             }
             if posted {
+                watch.note_progress();
+                watch.check_slow(|| self.two_shot_progress(rs, ag, forwarding, &forwarded, chunks));
                 if self.ring.is_some() {
                     self.drain_all()?;
                 }
@@ -1707,21 +1982,29 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
+                watch.check_slow(|| self.two_shot_progress(rs, ag, forwarding, &forwarded, chunks));
                 let err_seq = self.load_ctrl_error();
                 if err_seq != 0 {
+                    let context = watch.error_context(|| {
+                        self.two_shot_progress(rs, ag, forwarding, &forwarded, chunks)
+                    });
                     self.status.set_error(format!(
-                        "two-shot op {seq} abandoned: kernel timed out at seq {err_seq}"
+                        "two-shot op {seq} abandoned: kernel timed out at seq {err_seq}{context}"
                     ));
                     return Err(());
                 }
                 if !self.status.running.load(Ordering::Relaxed) {
-                    self.status
-                        .set_error(format!("RoCE proxy stopped inside two-shot op {seq}"));
+                    let context = watch.error_context(|| {
+                        self.two_shot_progress(rs, ag, forwarding, &forwarded, chunks)
+                    });
+                    self.status.set_error(format!(
+                        "RoCE proxy stopped inside two-shot op {seq}{context}"
+                    ));
                     return Err(());
                 }
             }
         }
-        self.pipe_op_release(seq, "two-shot")
+        self.pipe_op_release(&mut watch, "two-shot")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1777,12 +2060,14 @@ impl<B: VerbsBackend> ProxyCore<B> {
     fn run_ring_bidir_op(
         &mut self,
         seq: u64,
+        kind: u32,
         nbytes: u32,
         chunk_packs: u32,
         chunks: u32,
         phases: u32,
         mut credit: u32,
     ) -> Result<(), ()> {
+        let mut watch = OpWatch::new(seq, kind, self.n_hca, self.n_rail, self.n_lane);
         let w = self.world;
         let r = self.rank;
         let do_rs = (phases & PIPE_PHASE_RS) != 0;
@@ -1938,6 +2223,8 @@ impl<B: VerbsBackend> ProxyCore<B> {
             }
 
             if posted {
+                watch.note_progress();
+                watch.check_slow(|| self.ring_bidir_progress(&rs_sent, &ag_fwd, ag0_sent, chunks));
                 post_batch = post_batch.wrapping_add(1);
                 if (post_batch & 3) == 0 {
                     self.drain_cqs()?;
@@ -1948,21 +2235,29 @@ impl<B: VerbsBackend> ProxyCore<B> {
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
+                watch.check_slow(|| self.ring_bidir_progress(&rs_sent, &ag_fwd, ag0_sent, chunks));
                 let err_seq = self.load_ctrl_error();
                 if err_seq != 0 {
+                    let context = watch.error_context(|| {
+                        self.ring_bidir_progress(&rs_sent, &ag_fwd, ag0_sent, chunks)
+                    });
                     self.status.set_error(format!(
-                        "ring_bidir op {seq} abandoned: kernel timed out at seq {err_seq}"
+                        "ring_bidir op {seq} abandoned: kernel timed out at seq {err_seq}{context}"
                     ));
                     return Err(());
                 }
                 if !self.status.running.load(Ordering::Relaxed) {
-                    self.status
-                        .set_error(format!("RoCE proxy stopped inside ring_bidir op {seq}"));
+                    let context = watch.error_context(|| {
+                        self.ring_bidir_progress(&rs_sent, &ag_fwd, ag0_sent, chunks)
+                    });
+                    self.status.set_error(format!(
+                        "RoCE proxy stopped inside ring_bidir op {seq}{context}"
+                    ));
                     return Err(());
                 }
             }
         }
-        self.pipe_op_release(seq, "ring_bidir")
+        self.pipe_op_release(&mut watch, "ring_bidir")
     }
 
     fn run_varlen_op(
@@ -1995,6 +2290,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
             return Err(());
         }
         let slot = (seq & 1) as usize;
+        let mut watch = OpWatch::new(seq, KIND_VARLEN, self.n_hca, self.n_rail, self.n_lane);
         let row_off = self.varlen_recv_off
             + ((slot * self.world + self.rank) as u64) * self.varlen_bytes;
         let mut posted = 0u32;
@@ -2030,6 +2326,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                                 seq,
                                 lane,
                                 RemoteRange::Tail,
+                                &mut watch,
                             )?;
                         } else {
                             self.post_striped(
@@ -2046,22 +2343,28 @@ impl<B: VerbsBackend> ProxyCore<B> {
                     }
                 }
                 posted += 1;
+                watch.note_progress();
+                watch.check_slow(|| self.varlen_progress(posted, chunks));
                 idle = 0;
                 continue;
             }
             idle += 1;
             if idle % 64 == 0 {
                 self.drain_all()?;
+                watch.check_slow(|| self.varlen_progress(posted, chunks));
                 let err_seq = self.load_ctrl_error();
                 if err_seq != 0 {
+                    let context = watch.error_context(|| self.varlen_progress(posted, chunks));
                     self.status.set_error(format!(
-                        "variable-length op {seq} abandoned: kernel stopped at seq {err_seq}"
+                        "variable-length op {seq} abandoned: kernel stopped at seq {err_seq}{context}"
                     ));
                     return Err(());
                 }
                 if !self.status.running.load(Ordering::Relaxed) {
-                    self.status
-                        .set_error(format!("RoCE proxy stopped inside variable-length op {seq}"));
+                    let context = watch.error_context(|| self.varlen_progress(posted, chunks));
+                    self.status.set_error(format!(
+                        "RoCE proxy stopped inside variable-length op {seq}{context}"
+                    ));
                     return Err(());
                 }
             }
@@ -2207,9 +2510,11 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         let chunk_packs = self.load_slot_chunk_packs(slot);
                         let chunks = self.load_slot_chunks(slot);
                         if kind_1hop(kind) {
-                            self.run_ring_bidir_op(s, nbytes, chunk_packs, chunks, phases, credit)
+                            self.run_ring_bidir_op(
+                                s, kind, nbytes, chunk_packs, chunks, phases, credit,
+                            )
                         } else {
-                            self.run_pipe_op(s, nbytes, chunk_packs, chunks, phases, credit)
+                            self.run_pipe_op(s, kind, nbytes, chunk_packs, chunks, phases, credit)
                         }
                     })
                 } else {

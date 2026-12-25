@@ -1718,6 +1718,42 @@ fn pause_and_drain_rejects_ctrl_error_unprocessed_doorbell_and_failed_proxy() {
 }
 
 #[test]
+fn kernel_timeout_latches_progress_and_hca_lane_context() {
+    let cluster = MockCluster::new(2, 1, 4096, 8192, 0, None, None, None, false);
+    // Two-shot op at seq 1 (slot 1) with no GPU ready flags and a pre-latched kernel error.
+    cluster
+        .ctrl_word(0, CTRL_SLOT_NBYTES + 1)
+        .store(4096, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_KIND + 1)
+        .store(KIND_TWOSHOT, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_CHUNK_PACKS + 1)
+        .store(64, Ordering::Relaxed);
+    cluster
+        .ctrl_word(0, CTRL_SLOT_CHUNKS + 1)
+        .store(2, Ordering::Relaxed);
+    cluster.ctrl_word(0, CTRL_ERROR).store(5, Ordering::Release);
+    cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cluster.proxies[0].failed() {
+        assert!(
+            Instant::now() < deadline,
+            "proxy did not latch the kernel timeout"
+        );
+        std::thread::yield_now();
+    }
+    let err = cluster.proxies[0].error();
+    assert!(
+        err.contains("two-shot op 1 abandoned: kernel timed out at seq 5"),
+        "{err}"
+    );
+    assert!(err.contains("rs 0/2, ag 0/2, forwarding 0"), "{err}");
+    assert!(err.contains("hcas 1, rails 1, lanes 4"), "{err}");
+    assert!(err.contains("elapsed "), "{err}");
+}
+
+#[test]
 fn credit_transitions_on_four_rank_open_chain_pause_and_roll_over_without_deadlock() {
     // 4-rank open chain (3 hops between ranks 0 and 3) with 2 rails and held completions.
     // Credit-requiring pipelined ops must only send relayed credits on rail 0 so no unawaited
